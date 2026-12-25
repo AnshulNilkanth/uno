@@ -65,6 +65,7 @@ export interface GameState {
   activeColor: Color;
   activeSide: "light" | "dark";
   pendingDraw: number;
+  pendingDrawStackValue: number;
   pendingDrawColor: Color | null;
   drawnCardId: string | null;
   catchWindow: CatchWindow | null;
@@ -80,6 +81,7 @@ export interface GameState {
 export interface PlayOptions {
   chosenColor?: Color;
   targetPlayerId?: string;
+  additionalCardIds?: string[];
   callUno?: boolean;
   now?: number;
 }
@@ -93,5 +95,5 @@ export const DEFAULT_RULES: GameRules = {
   timeoutChances: true,
   timerEnabled: true,
   noMercyElimination: true,
-  drawStacking: false,
+  drawStacking: true,
 };

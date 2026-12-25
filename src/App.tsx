@@ -108,7 +108,7 @@ export default function App() {
   const [page, setPage] = useState<Page>("home");
   const [variant, setVariant] = useState<Variant>("classic");
   const [seatCount, setSeatCount] = useState(4);
-  const [seatNames, setSeatNames] = useState("");
+  const [playerNames, setPlayerNames] = useState<string[]>([]);
   const [playMode, setPlayMode] = useState<"offline" | RoomMode>("offline");
   const [joinCode, setJoinCode] = useState("");
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
@@ -123,7 +123,7 @@ export default function App() {
     timeoutChances: true,
     timerEnabled: true,
     noMercyElimination: true,
-    drawStacking: false,
+    drawStacking: true,
   });
   const [game, setGame] = useState<GameState | null>(null);
   const [privateTurnReady, setPrivateTurnReady] = useState(false);
@@ -146,6 +146,8 @@ export default function App() {
   const roomCredentialsRef = useRef<RoomCredentials | null>(null);
   const lastFeedbackKey = useRef<string | null>(null);
   const feedbackTimer = useRef<number | null>(null);
+  const groupPlayTimer = useRef<number | null>(null);
+  const groupPlayTriggered = useRef(false);
 
   useEffect(() => localStorage.setItem(PROFILE_KEY, JSON.stringify(profile)), [profile]);
   useEffect(() => localStorage.setItem(RESULTS_KEY, JSON.stringify(results)), [results]);
@@ -186,6 +188,7 @@ export default function App() {
   }, [game?.matchId, game?.turnStartedAt, game?.message]);
   useEffect(() => () => {
     if (feedbackTimer.current !== null) window.clearTimeout(feedbackTimer.current);
+    if (groupPlayTimer.current !== null) window.clearTimeout(groupPlayTimer.current);
   }, []);
   const current = game?.players[game.currentPlayer];
   const top = game?.discardPile[game.discardPile.length - 1];
@@ -197,10 +200,23 @@ export default function App() {
   const winRate = results.length ? Math.round((wins / results.length) * 100) : 0;
   const variantName = useMemo(() => VARIANTS.find((item) => item.id === game?.variant)?.name ?? "", [game?.variant]);
 
+  function getCatchPlayerId(): string | null {
+    const caughtPlayerId = game?.catchWindow?.playerId;
+    if (!game || !caughtPlayerId) return null;
+    if (room) return profile.id === caughtPlayerId ? null : profile.id;
+    const turnPlayer = game.players[game.currentPlayer];
+    if (turnPlayer?.active && turnPlayer.id !== caughtPlayerId) return turnPlayer.id;
+    return game.players.find((player) => player.active && player.id !== caughtPlayerId)?.id ?? null;
+  }
+
   function getSocket(): GameSocket {
     if (!socketRef.current) {
       const socketUrl = import.meta.env.VITE_SOCKET_URL || window.location.origin;
       const socket = io(socketUrl, { reconnection: true, timeout: 10_000 }) as GameSocket;
+      socket.on("connect_error", () => {
+        setConnectionStatus("offline");
+        setError("Could not reach the game server. Check that it is running and your connection is available.");
+      });
       socket.on("connect", () => {
         setConnectionStatus("connected");
         setError("");
@@ -212,10 +228,6 @@ export default function App() {
             return;
           }
           setRoom(result.data.room);
-        });
-        socket.on("connect_error", () => {
-          setConnectionStatus("offline");
-          setError("Could not reach the game server. Check the room address and your connection.");
         });
       });
       socket.on("disconnect", () => setConnectionStatus("reconnecting"));
@@ -321,8 +333,9 @@ export default function App() {
   function startGame() {
     setError("");
     try {
-      const typedNames = seatNames.split(",").map((name) => name.trim()).filter(Boolean);
-      const names = [profile.name, ...Array.from({ length: seatCount - 1 }, (_, index) => typedNames[index] || `Player ${index + 2}`)];
+      const names = Array.from({ length: seatCount }, (_, index) =>
+        playerNames[index]?.trim().slice(0, 18) || (index === 0 ? profile.name : `Player ${index + 1}`),
+      );
       const players = names.map((name, index) => ({
         id: index === 0 ? profile.id : createLocalId(),
         name,
@@ -340,6 +353,10 @@ export default function App() {
     setError("");
     setConnectionStatus("connecting");
     const socket = getSocket();
+    const requestTimeout = window.setTimeout(() => {
+      setConnectionStatus("offline");
+      setError("The game server did not respond. Check that it is running and try again.");
+    }, 10_000);
     socket.emit("room:create", {
       mode: playMode === "offline" ? "lan" : playMode,
       playerId: profile.id,
@@ -347,11 +364,13 @@ export default function App() {
       variant,
       rules,
     }, (result) => {
+      window.clearTimeout(requestTimeout);
       if (!result.ok) {
         setConnectionStatus("offline");
         setError(result.error);
         return;
       }
+      setError("");
       setRoomCredentials(result.data.credentials);
       setRoom(result.data.room);
       setGame(null);
@@ -374,17 +393,23 @@ export default function App() {
     setError("");
     setConnectionStatus("connecting");
     const socket = getSocket();
+    const requestTimeout = window.setTimeout(() => {
+      setConnectionStatus("offline");
+      setError("The game server did not respond. Check that it is running and try again.");
+    }, 10_000);
     socket.emit("room:join", {
       mode: playMode,
       code,
       playerId: profile.id,
       name: profile.name,
     }, (result) => {
+      window.clearTimeout(requestTimeout);
       if (!result.ok) {
         setConnectionStatus("offline");
         setError(result.error);
         return;
       }
+      setError("");
       setRoomCredentials(result.data.credentials);
       setRoom(result.data.room);
       setGame(null);
@@ -432,7 +457,7 @@ export default function App() {
 
   function chooseVariant(nextVariant: Variant) {
     setVariant(nextVariant);
-    const nextRules = { ...rules, drawStacking: nextVariant === "mercy" };
+    const nextRules = { ...rules, drawStacking: nextVariant !== "flip" };
     setRules(nextRules);
   }
 
@@ -454,7 +479,42 @@ export default function App() {
     });
   }
 
-  function doPlay(card: Card, options: { chosenColor?: Color; targetPlayerId?: string } = {}) {
+  function getAdditionalCardIds(card: Card): string[] {
+    if (!game || !handPlayer) return [];
+    const face = getFace(card, game.activeSide);
+    if (face.kind !== "number" || (face.value === 7 && game.rules.sevenRule)) return [];
+    return handPlayer.hand
+      .filter((candidate) => {
+        if (candidate.id === card.id) return false;
+        const candidateFace = getFace(candidate, game.activeSide);
+        return candidateFace.kind === "number" &&
+          candidateFace.color === face.color &&
+          candidateFace.value === face.value &&
+          isPlayable(game, candidate);
+      })
+      .map((candidate) => candidate.id);
+  }
+
+  function stopGroupPlayPress() {
+    if (groupPlayTimer.current !== null) {
+      window.clearTimeout(groupPlayTimer.current);
+      groupPlayTimer.current = null;
+    }
+  }
+
+  function startGroupPlayPress(card: Card) {
+    stopGroupPlayPress();
+    groupPlayTriggered.current = false;
+    const additionalCardIds = getAdditionalCardIds(card);
+    if (!additionalCardIds.length) return;
+    groupPlayTimer.current = window.setTimeout(() => {
+      groupPlayTimer.current = null;
+      groupPlayTriggered.current = true;
+      doPlay(card, { additionalCardIds });
+    }, 550);
+  }
+
+  function doPlay(card: Card, options: { chosenColor?: Color; targetPlayerId?: string; additionalCardIds?: string[] } = {}) {
     if (!game || !current || (room && current.id !== profile.id)) return;
     const playOptions = { ...options, callUno: unoArmed };
     transition(
@@ -559,7 +619,7 @@ export default function App() {
               <label className="lobby-setting-row"><span><b>Game variant</b><small>{hostView ? "Choose a game before starting" : "Only the host can edit settings"}</small></span>
                 <select value={room.variant} disabled={!hostView} onChange={(event) => {
                   const nextVariant = event.target.value as Variant;
-                  updateRoomSettings(nextVariant, { ...room.rules, drawStacking: nextVariant === "mercy" });
+                  updateRoomSettings(nextVariant, { ...room.rules, drawStacking: nextVariant !== "flip" });
                 }}>
                   {VARIANTS.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
                 </select>
@@ -584,6 +644,11 @@ export default function App() {
   }
 
   if (game && current) {
+    const handCount = handPlayer?.hand.length ?? 0;
+    const catchingPlayerId = getCatchPlayerId();
+    const canCallUno = handCount === 2 || (isMyTurn && (handPlayer?.hand ?? []).some(
+      (card) => getAdditionalCardIds(card).length === handCount - 2,
+    ));
     if (game.status === "finished") {
       const winner = game.players.find((player) => player.id === game.winnerId);
       return (
@@ -620,6 +685,11 @@ export default function App() {
             <p className="eyebrow">PRIVATE TURN</p>
             <h1>Pass the device to<br /><span>{current.name}</span></h1>
             <p className="muted">Make sure no one else can see your cards.</p>
+            {game.catchWindow && Date.now() <= game.catchWindow.expiresAt && catchingPlayerId &&
+              <button className="button button-danger button-large" onClick={() => {
+                transition((state) => catchUno(state, catchingPlayerId), { type: "catch" });
+                setPrivateTurnReady(true);
+              }}>Catch {game.players.find((player) => player.id === game.catchWindow?.playerId)?.name ?? "player"} · +7</button>}
             <button className="button button-primary button-large" onClick={() => {
               setGame((state) => state ? { ...state, turnStartedAt: Date.now() } : state);
               setPrivateTurnReady(true);
@@ -658,12 +728,15 @@ export default function App() {
             <div className={`arena ${moveFeedback ? `move-${moveFeedback}` : ""}`}>
               <div className={`game-message ${isMyTurn ? "is-your-turn" : ""}`} role="status" aria-live="polite">
                 <strong>{isMyTurn ? (game.drawnCardId ? "Card drawn" : "Your turn") : `${current.name}’s turn`}</strong>
-                <span>{isMyTurn ? (game.drawnCardId ? "Play it or pass." : "Choose a card or draw.") : game.message}</span>
+                <span>{isMyTurn ? (game.drawnCardId ? "Play any legal card or pass." : game.variant === "mercy" ? "Play a card or draw until you find one to play." : "Choose a card or draw.") : game.message}</span>
               </div>
               <div className="piles">
-                <button className="pile draw-pile" disabled={!isMyTurn} onClick={() => transition((state) => drawOne(state, current.id), { type: "draw" })} aria-label={`Draw one face-down card; ${game.drawPileCount ?? game.drawPile.length} cards remain`}>
-                  <span className="card-back-logo">UNO</span><small><b>DRAW</b> · {game.drawPileCount ?? game.drawPile.length} cards</small>
-                </button>
+                <div className="draw-pile-wrap">
+                  <button className="pile draw-pile" disabled={!isMyTurn} onClick={() => transition((state) => drawOne(state, current.id), { type: "draw" })} aria-label={`${game.variant === "mercy" ? "Draw until you get a playable card" : "Draw one face-down card"}; ${game.drawPileCount ?? game.drawPile.length} cards remain`}>
+                    <span className="card-back-logo">UNO</span>
+                  </button>
+                  <small className="draw-pile-count"><b>DRAW</b> · {game.drawPileCount ?? game.drawPile.length} cards</small>
+                </div>
                 <div className="active-color-wrap">
                   <span className="active-color-label">ACTIVE COLOR</span>
                   <i className={`color-dot ${colorName(game.activeColor)}`} />
@@ -677,11 +750,10 @@ export default function App() {
               </div>
               {(game.pendingDraw > 0 || game.pendingDrawColor) && <div className="penalty-banner">{game.pendingDrawColor ? `Draw until ${game.pendingDrawColor}` : `Draw ${game.pendingDraw} cards or stack a penalty card`}</div>}
               <div className="table-tools">
-                <button className={`button ${unoArmed ? "button-primary" : "button-quiet"}`} disabled={!isMyTurn || (handPlayer?.hand.length ?? 0) !== 2} onClick={() => setUnoArmed((value) => !value)}>UNO {unoArmed ? "✓" : "!"}</button>
-                {game.catchWindow && Date.now() <= game.catchWindow.expiresAt && game.catchWindow.playerId !== (room ? profile.id : current.id) &&
+                <button className={`button ${unoArmed ? "button-primary" : "button-quiet"}`} disabled={!isMyTurn || !canCallUno} onClick={() => setUnoArmed((value) => !value)}>UNO {unoArmed ? "✓" : "!"}</button>
+                {game.catchWindow && Date.now() <= game.catchWindow.expiresAt && catchingPlayerId &&
                   <button className="button button-danger" onClick={() => {
-                    const catcherId = room ? profile.id : current.id;
-                    transition((state) => catchUno(state, catcherId), { type: "catch" });
+                    transition((state) => catchUno(state, catchingPlayerId), { type: "catch" });
                   }}>CATCH · +7</button>}
                 {game.drawnCardId && isMyTurn && <button className="button button-quiet" onClick={() => {
                   transition((state) => passTurn(state, current.id), { type: "pass" });
@@ -695,22 +767,35 @@ export default function App() {
             </div>
             <footer className={`hand-area ${isMyTurn ? "is-current" : ""}`}>
               <div className="hand-heading"><div><span className="eyebrow">{room && !isMyTurn ? "YOUR HAND · WAITING" : "YOUR HAND"}</span><b>{handPlayer?.name}</b></div><small>{handPlayer?.handCount ?? handPlayer?.hand.length ?? 0} cards</small></div>
+              {isMyTurn && (handPlayer?.hand ?? []).some((card) => getAdditionalCardIds(card).length > 0) &&
+                <small className="group-play-hint">Long-press matching number cards to play them together.</small>}
               <div className="hand-cards">
                 {(handPlayer?.hand ?? []).map((card) => {
                   const playable = isMyTurn && isPlayable(game, card);
                   const face = getFace(card, game.activeSide);
                   const label = labelForCard(card, game);
+                  const groupable = getAdditionalCardIds(card).length > 0;
                   return (
                     <button
                       type="button"
                       key={card.id}
-                      className={`playing-card hand-card ${colorName(face.color)} ${playable ? "playable" : "unplayable"} ${card.id === game.drawnCardId && isMyTurn ? "just-drawn" : ""}`}
+                      className={`playing-card hand-card ${colorName(face.color)} ${playable ? "playable" : "unplayable"} ${groupable ? "groupable" : ""} ${card.id === game.drawnCardId && isMyTurn ? "just-drawn" : ""}`}
                       disabled={!playable}
+                      onPointerDown={() => startGroupPlayPress(card)}
+                      onPointerUp={stopGroupPlayPress}
+                      onPointerLeave={stopGroupPlayPress}
+                      onPointerCancel={stopGroupPlayPress}
+                      onContextMenu={(event) => event.preventDefault()}
                       onClick={() => {
+                        if (groupPlayTriggered.current) {
+                          groupPlayTriggered.current = false;
+                          return;
+                        }
                         if (face.color === null || (face.kind === "number" && face.value === 7 && game.rules.sevenRule)) setCardToPlay(card);
                         else doPlay(card);
                       }}
-                      aria-label={`Play ${describeFace(face)}`}
+                      title={groupable ? "Long-press to play all matching cards together" : undefined}
+                      aria-label={`Play ${describeFace(face)}${groupable ? "; long-press to play matching cards together" : ""}`}
                     >
                       <span className="card-corner card-corner-top" aria-hidden="true">{label}</span>
                       <span className="card-face-label">{label}</span>
@@ -818,16 +903,31 @@ export default function App() {
               </div>
               {playMode === "offline" ? <div className="setup-row">
                 <label>Players <select value={seatCount} onChange={(event) => setSeatCount(Number(event.target.value))}>{[2, 3, 4, 5, 6, 7, 8, 9, 10].map((count) => <option key={count}>{count}</option>)}</select></label>
-                <label className="names-field">Other player names <input value={seatNames} onChange={(event) => setSeatNames(event.target.value)} placeholder="Alex, Sam, Jamie (optional)" /></label>
+                <div className="player-name-fields" aria-label="Player names">
+                  {Array.from({ length: seatCount }, (_, index) => (
+                    <label key={index}>{`Player ${index + 1}`}
+                      <input
+                        value={playerNames[index] ?? ""}
+                        onChange={(event) => setPlayerNames((previous) => {
+                          const next = [...previous];
+                          next[index] = event.target.value;
+                          return next;
+                        })}
+                        placeholder={index === 0 ? profile.name : `Player ${index + 1}`}
+                        maxLength={18}
+                      />
+                    </label>
+                  ))}
+                </div>
                 <button className="button button-primary" onClick={startGame}>Start offline game <span>→</span></button>
               </div> : <div className="room-actions">
                 <div className="room-action-card">
                   <div><span className="eyebrow">HOST A GAME</span><b>{playMode === "lan" ? "Create a LAN room" : "Create an online room"}</b><small>{playMode === "lan" ? "Share your local network address and four-digit code." : "Share the website link and code with friends anywhere."}</small></div>
-                  <button className="button button-primary" onClick={createRemoteRoom}>Create room <span>→</span></button>
+                  <button className="button button-primary" onClick={createRemoteRoom} disabled={connectionStatus === "connecting"}>Create room <span>→</span></button>
                 </div>
                 <div className="room-action-card join-room-card">
                   <label><span className="eyebrow">JOIN A GAME</span><b>Have an invitation code?</b><input inputMode="numeric" maxLength={4} value={joinCode} onChange={(event) => setJoinCode(event.target.value.replace(/\D/g, "").slice(0, 4))} placeholder="4-digit code" aria-label="Four-digit room code" /></label>
-                  <button className="button button-quiet" onClick={joinRemoteRoom} disabled={joinCode.length !== 4}>Join room <span>↗</span></button>
+                  <button className="button button-quiet" onClick={joinRemoteRoom} disabled={joinCode.length !== 4 || connectionStatus === "connecting"}>Join room <span>↗</span></button>
                 </div>
               </div>}
               <p className="fine-print">{playMode === "offline"
@@ -861,8 +961,8 @@ export default function App() {
         {page === "rules" && (
           <div className="dashboard rules-page">
             <section className="rules-intro"><span className="eyebrow">THE QUICK GUIDE</span><h1>Three tables.<br /><span>One big color match.</span></h1><p>Match the top card by color, number, or symbol. First to empty their hand wins—with your house rules enabled.</p></section>
-            <div className="rules-grid">{VARIANTS.map((item, index) => <article className="panel rules-card" key={item.id}><span className={`history-icon ${item.id}`}>{index === 0 ? "7" : index === 1 ? "↕" : "×2"}</span><h2>{item.name}</h2><p>{item.detail}</p><ul>{(item.id === "classic" ? ["Match the active color or number.", "Skip, Reverse, and Draw Two change the turn.", "Wild cards let you choose the next color."] : item.id === "flip" ? ["Each card has a light and dark face.", "A Flip card changes the active side.", "Dark-side action cards are tougher."] : ["Stack equal or stronger draw penalties.", "Reach 25 cards and you are eliminated.", "The last active player wins if everyone else is out."]).map((line) => <li key={line}>{line}</li>)}</ul></article>)}</div>
-            <section className="panel custom-rules"><span className="eyebrow">HOUSE RULES IN THIS BUILD</span><h2>Pick what makes your table yours.</h2><p>Settings apply to the next local match. Penalty stacking is enabled by default for No Mercy.</p>
+            <div className="rules-grid">{VARIANTS.map((item, index) => <article className="panel rules-card" key={item.id}><span className={`history-icon ${item.id}`}>{index === 0 ? "7" : index === 1 ? "↕" : "×2"}</span><h2>{item.name}</h2><p>{item.detail}</p><ul>{(item.id === "classic" ? ["Match the active color or number.", "With two players, Skip and Reverse give the turn back to you.", "Draw Four makes your opponent draw before your next turn.", "Wild cards let you choose the next color."] : item.id === "flip" ? ["Each card has a light and dark face.", "A Flip card changes the active side.", "Dark-side action cards are tougher."] : ["Draw until you find a playable card, even if you could already play; then play it or pass.", "Stack equal or stronger draw penalties.", "Reach 25 cards and you are eliminated.", "The last active player wins if everyone else is out."]).map((line) => <li key={line}>{line}</li>)}</ul></article>)}</div>
+            <section className="panel custom-rules"><span className="eyebrow">HOUSE RULES IN THIS BUILD</span><h2>Pick what makes your table yours.</h2><p>Settings apply to the next local match. Penalty stacking is enabled by default for Classic and No Mercy.</p>
               <div className="rule-toggles">{(Object.keys(rules) as Array<keyof GameRules>).map((rule) => <label className="toggle-row" key={rule}><span><b>{({
                 numberOnlyWin: "Number cards only to win", zeroRule: "Zero rotates hands", sevenRule: "Seven swaps hands", catchPenalty: "UNO catch draws seven", timeoutEnabled: "Apply a penalty on timeout", timeoutChances: "Five timeout chances", timerEnabled: "Enable 30-second countdown", noMercyElimination: "No Mercy 25-card elimination", drawStacking: "Stack draw penalties",
               } as Record<keyof GameRules, string>)[rule]}</b></span><input type="checkbox" checked={rules[rule]} onChange={(event) => setRules((previous) => ({ ...previous, [rule]: event.target.checked }))} /></label>)}</div>

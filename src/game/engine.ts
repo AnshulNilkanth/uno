@@ -155,10 +155,11 @@ export function createGame(
     activeColor: getFace(first, "light").color!,
     activeSide: "light",
     pendingDraw: 0,
+    pendingDrawStackValue: 0,
     pendingDrawColor: null,
     drawnCardId: null,
     catchWindow: null,
-    rules: { ...DEFAULT_RULES, drawStacking: variant === "mercy", ...rules },
+    rules: { ...DEFAULT_RULES, drawStacking: variant !== "flip", ...rules },
     status: "playing",
     winnerId: null,
     message: `${gamePlayers[0].name} starts the game.`,
@@ -249,9 +250,8 @@ export function isPlayable(state: GameState, cardValue: Card): boolean {
   if (state.pendingDraw > 0) {
     if (!state.rules.drawStacking) return false;
     const amount = DRAW_VALUES[currentFace.kind];
-    return amount !== undefined && amount >= state.pendingDraw;
+    return amount !== undefined && amount >= (state.pendingDrawStackValue || state.pendingDraw);
   }
-  if (state.drawnCardId && cardValue.id !== state.drawnCardId) return false;
   const topFace = getFace(topCard(state), state.activeSide);
   if (currentFace.kind === "wildDraw4" && state.variant !== "mercy") {
     const player = state.players[state.currentPlayer];
@@ -296,11 +296,45 @@ export function drawOne(
     const drawn = drawCards(state, player, state.pendingDraw, random);
     state.message = `${player.name} drew ${drawn} penalty cards.`;
     state.pendingDraw = 0;
+    state.pendingDrawStackValue = 0;
     eliminateOverLimit(state, player);
     advanceTurn(state, 1, now);
     return state;
   }
   if (state.drawnCardId) throw new Error("You have already drawn this turn.");
+  if (state.variant === "mercy") {
+    let drawn = 0;
+    let playableCard: Card | undefined;
+    while (true) {
+      const count = drawCards(state, player, 1, random);
+      if (!count) break;
+      drawn += count;
+      eliminateOverLimit(state, player);
+      if (!player.active) {
+        advanceTurn(state, 1, now);
+        return state;
+      }
+      const candidate = player.hand[player.hand.length - 1];
+      if (isPlayable(state, candidate)) {
+        playableCard = candidate;
+        break;
+      }
+      if (state.drawPile.length === 0 && state.discardPile.length <= 1) break;
+    }
+    if (playableCard) {
+      state.drawnCardId = playableCard.id;
+      state.message = `${player.name} drew ${drawn} cards and found one to play.`;
+      return state;
+    }
+    if (drawn > 0) {
+      state.message = `${player.name} drew ${drawn} cards but none were playable.`;
+      advanceTurn(state, 1, now);
+      return state;
+    }
+    state.message = "There are no cards available to draw.";
+    advanceTurn(state, 1, now);
+    return state;
+  }
   const drawn = drawCards(state, player, 1, random);
   if (!drawn) {
     state.message = "There are no cards available to draw.";
@@ -308,7 +342,7 @@ export function drawOne(
     return state;
   }
   state.drawnCardId = player.hand[player.hand.length - 1].id;
-  state.message = `${player.name} drew a card. Play it or pass.`;
+  state.message = `${player.name} drew a card. Play any legal card or pass.`;
   return state;
 }
 
@@ -356,8 +390,29 @@ export function playCard(
   const cardIndex = player.hand.findIndex((candidate) => candidate.id === cardId);
   if (cardIndex < 0) throw new Error("That card is not in your hand.");
   const playedCard = player.hand[cardIndex];
-  if (!isPlayable(state, playedCard)) throw new Error("That card cannot be played now.");
+  const additionalCardIds = options.additionalCardIds ?? [];
+  if (!Array.isArray(additionalCardIds) || additionalCardIds.length > player.hand.length - 1) {
+    throw new Error("Choose valid matching cards to play together.");
+  }
+  const cardIds = [cardId, ...additionalCardIds];
+  if (new Set(cardIds).size !== cardIds.length) throw new Error("A card cannot be played twice.");
+  const playedCards = [playedCard];
+  for (const additionalCardId of additionalCardIds) {
+    const additionalCard = player.hand.find((candidate) => candidate.id === additionalCardId);
+    if (!additionalCard) throw new Error("That card is not in your hand.");
+    playedCards.push(additionalCard);
+  }
   const playedFace = getFace(playedCard, state.activeSide);
+  const playedFaces = playedCards.map((candidate) => getFace(candidate, state.activeSide));
+  if (playedCards.length > 1 && (
+    playedFace.kind !== "number" ||
+    playedFaces.some((faceValue) =>
+      faceValue.kind !== "number" || faceValue.color !== playedFace.color || faceValue.value !== playedFace.value
+    )
+  )) {
+    throw new Error("Only cards with the same color and number can be played together.");
+  }
+  if (playedCards.some((candidate) => !isPlayable(state, candidate))) throw new Error("That card cannot be played now.");
   if (playedFace.color === null && !options.chosenColor) throw new Error("Choose a color for the wild card.");
   if (playedFace.kind === "number" && playedFace.value === 7 && state.rules.sevenRule) {
     if (!options.targetPlayerId || options.targetPlayerId === playerId) {
@@ -366,16 +421,19 @@ export function playCard(
     getPlayer(state, options.targetPlayerId);
   }
 
-  player.hand.splice(cardIndex, 1);
-  state.discardPile.push(playedCard);
+  for (const cardToDiscard of playedCards) {
+    player.hand.splice(player.hand.findIndex((candidate) => candidate.id === cardToDiscard.id), 1);
+    state.discardPile.push(cardToDiscard);
+  }
   chooseColor(state, playedFace, options.chosenColor);
   state.catchWindow = null;
   state.drawnCardId = null;
-  state.message = `${player.name} played ${describeFace(playedFace)}.`;
+  state.message = `${player.name} played ${describeFace(playedFace)}${playedCards.length > 1 ? ` x${playedCards.length}` : ""}.`;
 
   const drawAmount = DRAW_VALUES[playedFace.kind] ?? 0;
   if (drawAmount > 0) {
     state.pendingDraw += drawAmount;
+    state.pendingDrawStackValue = drawAmount;
     state.message = `${player.name} played ${describeFace(playedFace)}. Draw ${state.pendingDraw} or stack.`;
   }
   if (playedFace.kind === "wildDrawColor") {
@@ -385,7 +443,8 @@ export function playCard(
   if (playedFace.kind === "reverse") {
     state.direction = state.direction === 1 ? -1 : 1;
   }
-  if (playedFace.kind === "skip" || playedFace.kind === "skipAll") {
+  const twoPlayersRemain = activePlayers(state).length === 2;
+  if (playedFace.kind === "skip" || playedFace.kind === "skipAll" || (playedFace.kind === "reverse" && twoPlayersRemain)) {
     advanceTurn(state, playedFace.kind === "skipAll" ? activePlayers(state).length : 2, now);
   } else {
     advanceTurn(state, 1, now);
@@ -466,12 +525,14 @@ export function recordTimeout(original: GameState, now = Date.now()): GameState 
     } else if (state.pendingDraw > 0) {
       drawCards(state, player, state.pendingDraw, Math.random);
       state.pendingDraw = 0;
+      state.pendingDrawStackValue = 0;
     } else {
       drawCards(state, player, 1, Math.random);
     }
     eliminateOverLimit(state, player);
   } else {
     state.pendingDraw = 0;
+    state.pendingDrawStackValue = 0;
     state.pendingDrawColor = null;
   }
   state.message = `${player.name} timed out (${player.timeouts}/5).`;

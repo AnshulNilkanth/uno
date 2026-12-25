@@ -5,6 +5,8 @@ UNO Table is a React and TypeScript card-game prototype with three play modes:
 - **Offline:** pass-and-play on one device, with private handoff screens.
 - **LAN:** players on the same Wi-Fi/LAN connect to the host computer’s address and join with a four-digit room code.
 - **Online:** players on different networks open the same publicly hosted app and join with a four-digit room code.
+- **Draw rules:** Classic and No Mercy stack equal-or-higher draw penalties; No Mercy can escalate from +2 to +2, +4, +6, and +10.
+- **UNO No Mercy:** drawing on a regular turn continues until a playable card is found, even if the player already has one; the player can play any legal card or pass.
 
 LAN and online rooms use a Socket.IO server that owns the match state, validates moves, hides opponents’ hands, supports reconnection, and transfers host control when the host disconnects. Room state is in memory and expires if the server restarts.
 

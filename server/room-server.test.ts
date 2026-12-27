@@ -6,7 +6,7 @@ import { io as connect, type Socket as ClientSocket } from "socket.io-client";
 import { Server } from "socket.io";
 import { InMemoryRoomStore } from "./room-store";
 import { originIsAllowed, registerRoomHandlers } from "./room-server";
-import { VERCEL_SOCKET_PATH } from "../src/net/socket-config";
+import { resolveRoomMode, VERCEL_SOCKET_PATH } from "../src/net/socket-config";
 import type {
   ClientToServerEvents,
   PublicGameState,
@@ -216,4 +216,114 @@ test("production sockets are restricted to the configured origin and use the Ver
   assert.equal(originIsAllowed("https://attacker.example", ["https://uno.example.com"], false), false);
   assert.equal(originIsAllowed(undefined, ["https://uno.example.com"], false), false);
   assert.equal(VERCEL_SOCKET_PATH, "/api/socket-io/socket.io");
+});
+
+test("Vercel LAN selections use the online room mode while local LAN stays local", () => {
+  assert.equal(resolveRoomMode("lan", false), "lan");
+  assert.equal(resolveRoomMode("lan", true), "online");
+  assert.equal(resolveRoomMode("online", true), "online");
+});
+
+test("Vercel room handlers create and join hosted rooms but reject true LAN requests", async () => {
+  const httpServer = createServer();
+  const io = new Server<ClientToServerEvents, ServerToClientEvents>(httpServer);
+  registerRoomHandlers(io, new InMemoryRoomStore(), { target: "vercel" });
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(0, "127.0.0.1", resolve);
+  });
+  const address = httpServer.address() as AddressInfo;
+  const url = `http://127.0.0.1:${address.port}`;
+  const clients: Client[] = [];
+
+  try {
+    const host = await connectClient(url);
+    clients.push(host);
+    const hostSnapshot = nextRoomSnapshot(host);
+    const created = await requestAck<CreateRoomData>((ack) => host.emit("room:create", {
+      mode: resolveRoomMode("lan", true),
+      playerId: "vercel-host",
+      name: "Host",
+      variant: "classic",
+      rules: {
+        numberOnlyWin: true,
+        zeroRule: false,
+        sevenRule: false,
+        catchPenalty: true,
+        timeoutEnabled: true,
+        timeoutChances: true,
+        timerEnabled: true,
+        noMercyElimination: true,
+        drawStacking: true,
+      },
+    }, ack));
+    if (!created.ok) throw new Error(created.error);
+    assert.match(created.data.room.code, /^\d{4}$/);
+    assert.equal(created.data.room.mode, "online");
+    assert.equal(created.data.credentials.mode, "online");
+    assert.equal((await hostSnapshot).players.length, 1);
+
+    const guest = await connectClient(url);
+    clients.push(guest);
+    const hostJoinSnapshot = nextRoomSnapshot(host);
+    const joined = await requestAck<JoinRoomData>((ack) => guest.emit("room:join", {
+      mode: resolveRoomMode("lan", true),
+      code: created.data.room.code,
+      playerId: "vercel-guest",
+      name: "Guest",
+    }, ack));
+    if (!joined.ok) throw new Error(joined.error);
+    assert.equal(joined.data.room.mode, "online");
+    assert.equal(joined.data.room.players.length, 2);
+    assert.equal((await hostJoinSnapshot).players.length, 2);
+
+    const hostStarted = nextGameSnapshot(host);
+    const guestStarted = nextGameSnapshot(guest);
+    const started = await requestAck<PublicGameState>((ack) => host.emit("room:start", ack));
+    if (!started.ok) throw new Error(started.error);
+    const [hostGame, guestGame] = await Promise.all([hostStarted, guestStarted]);
+    assert.equal(hostGame.currentPlayer, guestGame.currentPlayer);
+    assert.equal(hostGame.players[0].hand.length, 7);
+    assert.equal(guestGame.players[0].hand.length, 0);
+    assert.equal(guestGame.players[1].hand.length, 7);
+
+    const hostDisconnectSnapshot = nextRoomSnapshot(host);
+    guest.disconnect();
+    assert.equal((await hostDisconnectSnapshot).players[1].connected, false);
+
+    const restoredGuest = await connectClient(url);
+    clients.push(restoredGuest);
+    const restoredRoomSnapshot = nextRoomSnapshot(restoredGuest);
+    const restoredGameSnapshot = nextGameSnapshot(restoredGuest);
+    const rejoined = await requestAck<{ room: RoomSnapshot }>((ack) =>
+      restoredGuest.emit("room:rejoin", joined.data.credentials, ack));
+    if (!rejoined.ok) throw new Error(rejoined.error);
+    assert.equal((await restoredRoomSnapshot).players[1].connected, true);
+    assert.equal((await restoredGameSnapshot).players[1].hand.length, 7);
+
+    const lanRequestClient = await connectClient(url);
+    clients.push(lanRequestClient);
+    const rejected = await requestAck<CreateRoomData>((ack) => lanRequestClient.emit("room:create", {
+      mode: "lan",
+      playerId: "true-lan-host",
+      name: "LAN Host",
+      variant: "classic",
+      rules: {
+        numberOnlyWin: true,
+        zeroRule: false,
+        sevenRule: false,
+        catchPenalty: true,
+        timeoutEnabled: true,
+        timeoutChances: true,
+        timerEnabled: true,
+        noMercyElimination: true,
+        drawStacking: true,
+      },
+    }, ack));
+    if (rejected.ok) throw new Error("The Vercel server accepted a true LAN request.");
+    assert.match(rejected.error, /LAN rooms are only available/i);
+  } finally {
+    for (const client of clients) client.disconnect();
+    await new Promise<void>((resolve) => io.close(() => resolve()));
+  }
 });

@@ -13,7 +13,7 @@ import {
 } from "./game/engine";
 import { type Card, type Color, type GameRules, type GameState, type Variant } from "./game/types";
 import type { GameAction, GameSocket, PublicGameState, RoomCredentials, RoomMode, RoomSnapshot } from "./net/protocol";
-import { LOCAL_SOCKET_PATH, VERCEL_SOCKET_PATH } from "./net/socket-config";
+import { LOCAL_SOCKET_PATH, resolveRoomMode, VERCEL_SOCKET_PATH } from "./net/socket-config";
 
 type Profile = {
   id: string;
@@ -369,10 +369,6 @@ export default function App() {
 
   function createRemoteRoom() {
     if (roomRequestPending.current) return;
-    if (import.meta.env.PROD && playMode === "lan") {
-      setError("LAN play requires the game server to run on your local network. Choose Online on the deployed site.");
-      return;
-    }
     roomRequestPending.current = true;
     setError("");
     setConnectionStatus("connecting");
@@ -380,10 +376,10 @@ export default function App() {
     const requestTimeout = window.setTimeout(() => {
       roomRequestPending.current = false;
       setConnectionStatus("offline");
-      setError("The game server did not respond. Check that it is running and try again.");
+      setError("The game server did not respond. Check your connection and server configuration, then try again.");
     }, 10_000);
     socket.emit("room:create", {
-      mode: playMode === "offline" ? "lan" : playMode,
+      mode: resolveRoomMode(playMode === "offline" ? "lan" : playMode, import.meta.env.PROD),
       playerId: profile.id,
       name: profile.name,
       variant,
@@ -399,6 +395,7 @@ export default function App() {
       setError("");
       setRoomCredentials(result.data.credentials);
       setRoom(result.data.room);
+      setPlayMode(result.data.room.mode);
       setGame(null);
       setJoinCode("");
       setPrivateTurnReady(false);
@@ -416,10 +413,6 @@ export default function App() {
       setError("Choose LAN or online before joining a room.");
       return;
     }
-    if (import.meta.env.PROD && playMode === "lan") {
-      setError("LAN play requires the game server to run on your local network. Choose Online on the deployed site.");
-      return;
-    }
     if (roomRequestPending.current) return;
     roomRequestPending.current = true;
     setError("");
@@ -428,10 +421,10 @@ export default function App() {
     const requestTimeout = window.setTimeout(() => {
       roomRequestPending.current = false;
       setConnectionStatus("offline");
-      setError("The game server did not respond. Check that it is running and try again.");
+      setError("The game server did not respond. Check your connection and server configuration, then try again.");
     }, 10_000);
     socket.emit("room:join", {
-      mode: playMode,
+      mode: resolveRoomMode(playMode, import.meta.env.PROD),
       code,
       playerId: profile.id,
       name: profile.name,
@@ -446,6 +439,7 @@ export default function App() {
       setError("");
       setRoomCredentials(result.data.credentials);
       setRoom(result.data.room);
+      setPlayMode(result.data.room.mode);
       setGame(null);
       setJoinCode("");
       setPrivateTurnReady(false);
@@ -924,11 +918,16 @@ export default function App() {
               <div><small>PLAYER ID</small><b>#{profile.publicId}</b><span>guest account</span></div>
             </section>
             <section className="play-panel panel" id="play-panel">
-              <div className="section-heading"><div><span className="eyebrow">PICK YOUR TABLE</span><h2>Choose how to play</h2></div><span className={`local-badge ${playMode !== "offline" ? "network-badge" : ""}`}><i /> {playMode === "offline" ? "ONE DEVICE" : playMode === "lan" ? "SAME WI-FI / LAN" : "ANY NETWORK"}</span></div>
+              <div className="section-heading"><div><span className="eyebrow">PICK YOUR TABLE</span><h2>Choose how to play</h2></div><span className={`local-badge ${playMode !== "offline" ? "network-badge" : ""}`}><i /> {playMode === "offline" ? "ONE DEVICE" : playMode === "lan" ? (import.meta.env.PROD ? "VERCEL HOSTED" : "SAME WI-FI / LAN") : "ANY NETWORK"}</span></div>
               <div className="mode-grid">
                 {([
                   { id: "offline" as const, icon: "📱", title: "Offline", note: "Pass one device around" },
-                  { id: "lan" as const, icon: "📶", title: "LAN", note: "Friends on the same network" },
+                  {
+                    id: "lan" as const,
+                    icon: "📶",
+                    title: import.meta.env.PROD ? "LAN / Vercel" : "LAN",
+                    note: import.meta.env.PROD ? "Vercel-hosted, works across networks" : "Friends on the same network",
+                  },
                   { id: "online" as const, icon: "🌐", title: "Online", note: "Friends anywhere" },
                 ]).map((option) => <button key={option.id} className={`mode-card ${playMode === option.id ? "selected" : ""}`} onClick={() => setPlayMode(option.id)}>
                   <span className="mode-icon">{option.icon}</span><b>{option.title}</b><small>{option.note}</small><i>{playMode === option.id ? "✓" : "○"}</i>
@@ -964,7 +963,9 @@ export default function App() {
                 <button className="button button-primary" onClick={startGame}>Start offline game <span>→</span></button>
               </div> : <div className="room-actions">
                 <div className="room-action-card">
-                  <div><span className="eyebrow">HOST A GAME</span><b>{playMode === "lan" ? "Create a LAN room" : "Create an online room"}</b><small>{playMode === "lan" ? "Share your local network address and four-digit code." : "Share the website link and code with friends anywhere."}</small></div>
+                  <div><span className="eyebrow">HOST A GAME</span><b>{playMode === "lan" ? (import.meta.env.PROD ? "Create a Vercel-hosted room" : "Create a LAN room") : "Create an online room"}</b><small>{playMode === "lan"
+                    ? (import.meta.env.PROD ? "Uses the Vercel game server; friends can join from anywhere." : "Share your local network address and four-digit code.")
+                    : "Share the website link and code with friends anywhere."}</small></div>
                   <button className="button button-primary" onClick={createRemoteRoom} disabled={connectionStatus === "connecting"}>Create room <span>→</span></button>
                 </div>
                 <div className="room-action-card join-room-card">
@@ -975,7 +976,9 @@ export default function App() {
               <p className="fine-print">{playMode === "offline"
                 ? "Offline games stay on this device. Each player gets a private handoff screen."
                 : playMode === "lan"
-                  ? "LAN uses the host’s running server. Everyone must open the host’s LAN address on the same Wi-Fi/network."
+                  ? (import.meta.env.PROD
+                    ? "On Vercel, this selection creates an internet-accessible room using Vercel’s game server. For a true same-Wi-Fi LAN room, run the app on the host device."
+                    : "LAN uses the host’s running server. Everyone must open the host’s LAN address on the same Wi-Fi/network.")
                   : "Online play works across networks when everyone opens the same publicly hosted app. The room code alone does not create an internet connection."}</p>
             </section>
             <section className="lower-grid">
@@ -984,7 +987,9 @@ export default function App() {
               </article>
               <article className="rules-promo"><div><span className="eyebrow">NEW TO THE TABLE?</span><h2>Learn the moves.<br />Then make your own.</h2><p>A quick guide to colors, action cards, and house rules.</p><button className="button button-light" onClick={() => setPage("rules")}>Open rules guide <span>↗</span></button></div><div className="promo-cards"><i>+2</i><i>↻</i><i>W</i></div></article>
             </section>
-            <div className="infra-note"><span>ⓘ</span><p><b>Online and LAN rooms use the authoritative game server.</b> Voice chat and APK downloads are not configured. For internet play, deploy the app publicly; for LAN play, run the app on the host’s network and share its LAN address.</p></div>
+            <div className="infra-note"><span>ⓘ</span><p><b>Online rooms use the authoritative game server.</b> Voice chat and APK downloads are not configured. {import.meta.env.PROD
+              ? "On Vercel, LAN selection uses the Vercel-hosted server and is available over the internet; Vercel cannot host inside your local Wi-Fi network."
+              : "For LAN play, run the app on the host’s network and share its LAN address."}</p></div>
           </div>
         )}
         {page === "profile" && (

@@ -2,10 +2,10 @@ import { createServer } from "node:http";
 import { createAdapter } from "@socket.io/redis-adapter";
 import Redis from "ioredis";
 import { Server } from "socket.io";
-import type { ClientToServerEvents, ServerToClientEvents } from "../src/net/protocol";
-import { VERCEL_SOCKET_PATH } from "../src/net/socket-config";
-import { originIsAllowed, registerRoomHandlers } from "../server/room-server";
-import { RedisRoomStore } from "../server/room-store";
+import type { ClientToServerEvents, ServerToClientEvents } from "../../src/net/protocol";
+import { VERCEL_SOCKET_PATH } from "../../src/net/socket-config";
+import { originIsAllowed, registerRoomHandlers } from "../../server/room-server";
+import { RedisRoomStore } from "../../server/room-store";
 
 const redisUrl = process.env.REDIS_URL;
 if (!redisUrl) throw new Error("REDIS_URL is required for the production multiplayer server.");

@@ -3,7 +3,7 @@
 UNO Table is a React and TypeScript card game with three play modes:
 
 - **Offline:** pass-and-play on one device.
-- **LAN:** the local Node.js server hosts rooms for devices on the same Wi-Fi network.
+- **LAN:** the local Node.js server hosts rooms for devices on the same Wi-Fi network. On Vercel, choosing LAN uses the Vercel-hosted online server instead; Vercel cannot host inside a player's local network.
 - **Online:** Vercel Functions host Socket.IO WebSocket connections; Redis stores authoritative room and game state and coordinates broadcasts between function instances.
 
 Classic UNO, UNO Flip, No Mercy, house rules, private hands, reconnect credentials, host transfer, card actions, and game history remain in the app.
@@ -12,10 +12,10 @@ Classic UNO, UNO Flip, No Mercy, house rules, private hands, reconnect credentia
 
 - The shared rules engine is in `src/game/engine.ts`.
 - Local development and LAN use `server/index.ts` with an in-memory room store.
-- Vercel Online uses `api/socket-io.ts`. It accepts WebSocket transport only at `/api/socket-io/socket.io`, because Vercel Functions do not provide Socket.IO's polling transport to the same function instance.
+- Vercel Online uses `api/socket-io/[...path].ts` for the nested `/api/socket-io/socket.io` WebSocket endpoint. It accepts WebSocket transport only because Vercel Functions do not provide Socket.IO's polling transport to the same function instance. The SPA fallback explicitly excludes `/api/*` so API requests cannot be served `index.html`.
 - Production room mutations use Redis room records and per-room Redis locks. The Socket.IO Redis adapter broadcasts between Vercel function instances. No production room state depends on a process-local `Map`.
 - Vercel function connections end at the configured maximum duration (300 seconds here). Clients reconnect and restore their room/game from Redis. Redis retains active rooms for up to six hours and rooms with no connected seats for two minutes.
-- Offline mode stays entirely local. Vercel cannot host a game server inside a player's local Wi-Fi network; LAN mode is available when running the local server.
+- Offline mode stays entirely local. Vercel cannot host a game server inside a player's local Wi-Fi network; true LAN mode is available when running the local server. The deployed app maps a LAN selection to its Redis-backed online room service.
 
 Vercel's current [WebSocket documentation](https://vercel.com/docs/functions/websockets) supports WebSockets on Functions, requires WebSocket transport for Socket.IO, and recommends external state and cross-instance messaging. Idle connections use provisioned memory and are subject to function duration and usage limits. The project configures a 300-second maximum; see [Vercel function limits](https://vercel.com/docs/functions/limitations).
 
@@ -41,6 +41,8 @@ npm run dev:lan
 ```
 
 Share the host's LAN address and room code. Other devices must be on the same network and open that address. Allow inbound TCP port `5173` in the host firewall. Vite proxies Socket.IO to the local server on port `3001`.
+
+On the deployed Vercel app, selecting **LAN / Vercel** instead creates a Vercel-hosted room that works over the internet. Set `REDIS_URL` as described below; this is not a local Wi-Fi server.
 
 Offline pass-and-play requires no server.
 

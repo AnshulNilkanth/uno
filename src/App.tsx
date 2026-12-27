@@ -13,6 +13,7 @@ import {
 } from "./game/engine";
 import { type Card, type Color, type GameRules, type GameState, type Variant } from "./game/types";
 import type { GameAction, GameSocket, PublicGameState, RoomCredentials, RoomMode, RoomSnapshot } from "./net/protocol";
+import { LOCAL_SOCKET_PATH, VERCEL_SOCKET_PATH } from "./net/socket-config";
 
 type Profile = {
   id: string;
@@ -148,6 +149,8 @@ export default function App() {
   const feedbackTimer = useRef<number | null>(null);
   const groupPlayTimer = useRef<number | null>(null);
   const groupPlayTriggered = useRef(false);
+  const roomRequestPending = useRef(false);
+  const actionPending = useRef(false);
 
   useEffect(() => localStorage.setItem(PROFILE_KEY, JSON.stringify(profile)), [profile]);
   useEffect(() => localStorage.setItem(RESULTS_KEY, JSON.stringify(results)), [results]);
@@ -190,6 +193,17 @@ export default function App() {
     if (feedbackTimer.current !== null) window.clearTimeout(feedbackTimer.current);
     if (groupPlayTimer.current !== null) window.clearTimeout(groupPlayTimer.current);
   }, []);
+  useEffect(() => {
+    if (!room) return;
+    const socket = socketRef.current;
+    if (!socket) return;
+    const heartbeat = () => {
+      if (socket.connected) socket.emit("room:heartbeat");
+    };
+    heartbeat();
+    const interval = window.setInterval(heartbeat, 10_000);
+    return () => window.clearInterval(interval);
+  }, [room?.code]);
   const current = game?.players[game.currentPlayer];
   const top = game?.discardPile[game.discardPile.length - 1];
   const topFace = top && game ? getFace(top, game.activeSide) : null;
@@ -211,12 +225,14 @@ export default function App() {
 
   function getSocket(): GameSocket {
     if (!socketRef.current) {
-      const socketUrl = import.meta.env.VITE_SOCKET_URL || window.location.origin;
-      const socket = io(socketUrl, { reconnection: true, timeout: 10_000 }) as GameSocket;
+      const socketOptions = import.meta.env.PROD
+        ? { path: VERCEL_SOCKET_PATH, transports: ["websocket" as const] }
+        : { path: LOCAL_SOCKET_PATH };
+      const socket = io(window.location.origin, { ...socketOptions, reconnection: true, timeout: 10_000 }) as GameSocket;
       socket.on("connect_error", () => {
         setConnectionStatus("offline");
-        setError(import.meta.env.PROD && !import.meta.env.VITE_SOCKET_URL
-          ? "The game server URL is not configured. Set VITE_SOCKET_URL to your public game server and redeploy the frontend."
+        setError(import.meta.env.PROD
+          ? "Could not reach the Vercel game server. Check the /api/socket-io function and REDIS_URL configuration."
           : "Could not reach the game server. Check that it is running and your connection is available.");
       });
       socket.on("connect", () => {
@@ -352,10 +368,17 @@ export default function App() {
   }
 
   function createRemoteRoom() {
+    if (roomRequestPending.current) return;
+    if (import.meta.env.PROD && playMode === "lan") {
+      setError("LAN play requires the game server to run on your local network. Choose Online on the deployed site.");
+      return;
+    }
+    roomRequestPending.current = true;
     setError("");
     setConnectionStatus("connecting");
     const socket = getSocket();
     const requestTimeout = window.setTimeout(() => {
+      roomRequestPending.current = false;
       setConnectionStatus("offline");
       setError("The game server did not respond. Check that it is running and try again.");
     }, 10_000);
@@ -367,6 +390,7 @@ export default function App() {
       rules,
     }, (result) => {
       window.clearTimeout(requestTimeout);
+      roomRequestPending.current = false;
       if (!result.ok) {
         setConnectionStatus("offline");
         setError(result.error);
@@ -392,10 +416,17 @@ export default function App() {
       setError("Choose LAN or online before joining a room.");
       return;
     }
+    if (import.meta.env.PROD && playMode === "lan") {
+      setError("LAN play requires the game server to run on your local network. Choose Online on the deployed site.");
+      return;
+    }
+    if (roomRequestPending.current) return;
+    roomRequestPending.current = true;
     setError("");
     setConnectionStatus("connecting");
     const socket = getSocket();
     const requestTimeout = window.setTimeout(() => {
+      roomRequestPending.current = false;
       setConnectionStatus("offline");
       setError("The game server did not respond. Check that it is running and try again.");
     }, 10_000);
@@ -406,6 +437,7 @@ export default function App() {
       name: profile.name,
     }, (result) => {
       window.clearTimeout(requestTimeout);
+      roomRequestPending.current = false;
       if (!result.ok) {
         setConnectionStatus("offline");
         setError(result.error);
@@ -441,7 +473,15 @@ export default function App() {
   }
 
   function sendRemoteAction(action: GameAction) {
+    if (actionPending.current) return;
+    actionPending.current = true;
+    const timeout = window.setTimeout(() => {
+      actionPending.current = false;
+      setError("The game server did not confirm that move. Check your connection and try again.");
+    }, 10_000);
     getSocket().emit("game:action", action, (result) => {
+      window.clearTimeout(timeout);
+      actionPending.current = false;
       if (!result.ok) setError(result.error);
     });
   }

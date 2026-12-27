@@ -1,19 +1,29 @@
 # UNO Table
 
-UNO Table is a React and TypeScript card-game prototype with three play modes:
+UNO Table is a React and TypeScript card game with three play modes:
 
-- **Offline:** pass-and-play on one device, with private handoff screens.
-- **LAN:** players on the same Wi-Fi/LAN connect to the host computer’s address and join with a four-digit room code.
-- **Online:** players on different networks open the same publicly hosted app and join with a four-digit room code.
-- **Draw rules:** Classic and No Mercy stack equal-or-higher draw penalties; No Mercy can escalate from +2 to +2, +4, +6, and +10.
-- **UNO No Mercy:** drawing on a regular turn continues until a playable card is found, even if the player already has one; the player can play any legal card or pass.
+- **Offline:** pass-and-play on one device.
+- **LAN:** the local Node.js server hosts rooms for devices on the same Wi-Fi network.
+- **Online:** Vercel Functions host Socket.IO WebSocket connections; Redis stores authoritative room and game state and coordinates broadcasts between function instances.
 
-LAN and online rooms use a Socket.IO server that owns the match state, validates moves, hides opponents’ hands, supports reconnection, and transfers host control when the host disconnects. Room state is in memory and expires if the server restarts.
+Classic UNO, UNO Flip, No Mercy, house rules, private hands, reconnect credentials, host transfer, card actions, and game history remain in the app.
+
+## Architecture
+
+- The shared rules engine is in `src/game/engine.ts`.
+- Local development and LAN use `server/index.ts` with an in-memory room store.
+- Vercel Online uses `api/socket-io.ts`. It accepts WebSocket transport only at `/api/socket-io/socket.io`, because Vercel Functions do not provide Socket.IO's polling transport to the same function instance.
+- Production room mutations use Redis room records and per-room Redis locks. The Socket.IO Redis adapter broadcasts between Vercel function instances. No production room state depends on a process-local `Map`.
+- Vercel function connections end at the configured maximum duration (300 seconds here). Clients reconnect and restore their room/game from Redis. Redis retains active rooms for up to six hours and rooms with no connected seats for two minutes.
+- Offline mode stays entirely local. Vercel cannot host a game server inside a player's local Wi-Fi network; LAN mode is available when running the local server.
+
+Vercel's current [WebSocket documentation](https://vercel.com/docs/functions/websockets) supports WebSockets on Functions, requires WebSocket transport for Socket.IO, and recommends external state and cross-instance messaging. Idle connections use provisioned memory and are subject to function duration and usage limits. The project configures a 300-second maximum; see [Vercel function limits](https://vercel.com/docs/functions/limitations).
 
 ## Requirements
 
 - Node.js 20 or newer
 - npm
+- A Redis database for Vercel Online (Upstash Redis through the Vercel Marketplace is supported)
 
 ## Local development
 
@@ -22,50 +32,76 @@ npm install
 npm run dev
 ```
 
-Open the URL Vite prints. For LAN play, run:
+Vite prints the local URL. This starts the web app and local game server; rooms use in-memory storage, so no Redis variables are needed.
+
+For LAN play:
 
 ```powershell
 npm run dev:lan
 ```
 
-The host shares the LAN address and four-digit code shown in the lobby. Other devices must be on the same network, open that address, and choose **LAN** before joining. Allow incoming TCP connections to port `5173` in the host firewall; Vite proxies Socket.IO traffic to the local game server on port `3001`.
+Share the host's LAN address and room code. Other devices must be on the same network and open that address. Allow inbound TCP port `5173` in the host firewall. Vite proxies Socket.IO to the local server on port `3001`.
 
-For online play, the web app and Socket.IO server must both be publicly reachable over HTTPS. A Vercel deployment of this Vite app only builds the frontend; it does not start `server/index.ts`, so rooms cannot be created unless you also deploy the game server. This repository includes a Render Blueprint in `render.yaml` for that server:
+Offline pass-and-play requires no server.
 
-1. In Render, create a Blueprint from this GitHub repository and deploy the `uno-table-game-server` web service.
-2. In the Render service’s environment settings, set `CORS_ORIGIN` to the exact Vercel site origin, such as `https://your-project.vercel.app` (no trailing slash). Add comma-separated origins if you use a custom domain too. Redeploy the Render service after changing it.
-3. In Vercel, add `VITE_SOCKET_URL` with the Render service URL, such as `https://uno-table-game-server.onrender.com`, for the Production environment. Add it to Preview too if you want preview deployments to use the game server; each preview origin must also be allowed by `CORS_ORIGIN`.
-4. Redeploy the Vercel frontend so the build includes `VITE_SOCKET_URL`. Check that opening `https://<your-render-service>.onrender.com/health` returns `{"status":"ok","rooms":0}`.
-5. Open the Vercel site, choose **Online**, and create a room. Use **LAN** only when running the server on the host’s local network with `npm run dev:lan`.
+## Vercel and Redis setup
 
-Once the Render Blueprint is connected to the repository, it can auto-deploy server changes from GitHub as well. The Render free plan may sleep when idle; use an always-on plan for more reliable play. A code is not a connection address: everyone must be able to reach the game server. Room state is in memory and is lost when the server restarts.
+1. Push this repository to GitHub and import it into Vercel. Use the repository root as the project root, `npm run build` as the build command, and `dist` as the output directory. `vercel.json` enables Fluid compute, configures the Socket.IO function duration, and provides the SPA fallback.
+2. In Vercel **Storage / Marketplace**, create or connect an Upstash Redis database.
+3. In the Upstash database console, copy the **Node.js/ioredis TLS connection URL** (it starts with `rediss://`) and add it to Vercel as the server-only environment variable `REDIS_URL`. Add it to Production and Preview if those environments should create rooms. Do not expose it with a `VITE_` prefix. The Redis adapter needs Redis Pub/Sub; REST URL/token variables alone are not a substitute for this connection URL.
+4. If you use a custom Vercel domain not covered by Vercel's deployment host variables, set optional `ALLOWED_ORIGINS` to the exact allowed origin(s), comma-separated and without trailing slashes, for example `https://uno.example.com`.
+5. Remove any old `VITE_SOCKET_URL` setting and redeploy. Online connects to the same Vercel origin at `/api/socket-io/socket.io`; the frontend does not need a public Redis or backend URL.
+6. Verify `https://<your-vercel-domain>/api/health` returns `{"status":"ok","redis":"ok"}`. Open the site in two separate browsers/devices, choose **Online**, create a room in one, and join with its code in the other.
 
-The guest profile/history live in browser local storage. Room reconnection credentials are stored locally so a player can rejoin the same in-memory room after a temporary disconnect.
+Vercel automatically sets deployment host environment variables used for origin checks. Keep Redis credentials server-side. `.env.example` lists the only production configuration required by this code.
 
-## Checks and production bundle
+### Local testing of the Vercel function
+
+`npm run dev` tests the local/LAN server. To test the Vercel function path, link the project and install/use the Vercel CLI:
+
+```powershell
+npx vercel link
+npx vercel env pull .env.local
+npx vercel dev
+```
+
+The pulled `.env.local` is ignored by Git. It must contain `REDIS_URL` for the serverless Online path.
+
+## Checks and production server
 
 ```powershell
 npm test
 npm run build
 ```
 
-`npm test` exercises the shared rules engine. `npm run build` type-checks the frontend and server and creates the static web bundle in `dist`.
+The tests cover the rules engine and a multiplayer room lifecycle: LAN room creation, joining, hidden hands, synchronized actions, invalid turns/codes, reconnection, host transfer, concurrent room mutations, and local rate limits.
 
-To run the production server after building:
+For a single Node.js process outside Vercel, build and run:
 
 ```powershell
+npm run build
 $env:NODE_ENV = "production"
 npm start
 ```
 
-It serves both the web app and Socket.IO from port `3001` by default. Set `PORT` to the port required by your hosting provider. Use a host that supports a persistent Node.js process and WebSocket upgrades; serverless static hosting alone is not sufficient.
+That standalone server uses in-memory room storage and is for local/single-process use, not the Vercel production multiplayer architecture.
 
-## PWA installation
+## Environment variables
 
-The manifest and service worker are included. The service worker is registered for production builds; serve the site over HTTPS (or localhost during development) to enable PWA installation and offline asset caching. Browsers that expose the install prompt show an Install app control. On iOS/iPadOS, open the site in Safari and use **Share → Add to Home Screen**.
+| Variable | Required | Use |
+| --- | --- | --- |
+| `REDIS_URL` | Vercel Online | Server-only Redis TLS URL used for room storage, locking, rate limits, and Socket.IO Pub/Sub. |
+| `ALLOWED_ORIGINS` | Optional | Additional exact origins for custom domains. |
+| `PORT` | Local server only | Local Node.js server port; defaults to `3001`. |
+| `APP_PORT` | Local LAN only | Port included in the local LAN invitation; defaults to `5173`. |
 
-## Remaining scope and deployment limits
+Do not set `VITE_SOCKET_URL` for Vercel Online; the client uses the same Vercel origin. The production backend validates `REDIS_URL` when the Socket.IO function starts.
 
-The multiplayer server currently keeps rooms in memory, so a process restart ends active rooms; it is a working starter server, not a horizontally scaled production service. This workspace does not include PostgreSQL persistence, secure guest-profile recovery across devices, text/voice chat, WebRTC signaling or TURN service, full achievements/analytics, a Capacitor project, a signed APK, or deployment credentials. The four-digit guest profile ID is generated in the browser and is not globally reserved; clearing browser data removes the local profile and results.
+## Known limitations
 
-Voice requires WebRTC signaling and STUN/TURN infrastructure. An APK requires a configured Android SDK/Capacitor build and signing keys; no APK link is provided until a real build is hosted.
+- Vercel terminates long-lived WebSockets at the function's maximum duration. Clients automatically reconnect; active room/game state and rejoin credentials are stored in Redis.
+- Active connections consume provisioned memory while idle, and Redis/Vercel usage may incur charges. Review the current Vercel and Upstash plan limits before scaling.
+- Redis is an external managed data store connected through Vercel; the game backend and frontend run on Vercel.
+- Four-digit room codes are convenient invitations, not account identity. Reconnection relies on an unguessable token kept in local storage on that device.
+- Rooms are ephemeral and expire after inactivity; this is not a permanent match-history service.
+- Voice chat, WebRTC signaling, TURN, and APK builds are not configured.

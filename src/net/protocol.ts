@@ -45,6 +45,7 @@ export interface ClientToServerEvents {
   "room:create": (input: { mode: RoomMode; playerId: string; name: string; variant: Variant; rules: GameRules }, ack: (result: RoomAck<{ room: RoomSnapshot; credentials: RoomCredentials }>) => void) => void;
   "room:join": (input: { mode: RoomMode; code: string; playerId: string; name: string }, ack: (result: RoomAck<{ room: RoomSnapshot; credentials: RoomCredentials }>) => void) => void;
   "room:rejoin": (input: RoomCredentials, ack: (result: RoomAck<{ room: RoomSnapshot }>) => void) => void;
+  "room:heartbeat": () => void;
   "room:update": (input: { variant: Variant; rules: GameRules }, ack: (result: RoomAck<RoomSnapshot>) => void) => void;
   "room:start": (ack: (result: RoomAck<PublicGameState>) => void) => void;
   "room:restart": (ack: (result: RoomAck<PublicGameState>) => void) => void;

@@ -215,7 +215,9 @@ export default function App() {
       const socket = io(socketUrl, { reconnection: true, timeout: 10_000 }) as GameSocket;
       socket.on("connect_error", () => {
         setConnectionStatus("offline");
-        setError("Could not reach the game server. Check that it is running and your connection is available.");
+        setError(import.meta.env.PROD && !import.meta.env.VITE_SOCKET_URL
+          ? "The game server URL is not configured. Set VITE_SOCKET_URL to your public game server and redeploy the frontend."
+          : "Could not reach the game server. Check that it is running and your connection is available.");
       });
       socket.on("connect", () => {
         setConnectionStatus("connected");

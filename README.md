@@ -30,7 +30,15 @@ npm run dev:lan
 
 The host shares the LAN address and four-digit code shown in the lobby. Other devices must be on the same network, open that address, and choose **LAN** before joining. Allow incoming TCP connections to port `5173` in the host firewall; Vite proxies Socket.IO traffic to the local game server on port `3001`.
 
-For online play, deploy the combined web app and Socket.IO server at a publicly reachable URL over HTTPS. All players open that same URL, choose **Online**, and enter the room code. A code is not a connection address: players cannot join across networks unless the host’s app/server is reachable from the internet. A separate frontend origin requires `VITE_SOCKET_URL` at build time and `CORS_ORIGIN` on the server.
+For online play, the web app and Socket.IO server must both be publicly reachable over HTTPS. A Vercel deployment of this Vite app only builds the frontend; it does not start `server/index.ts`, so rooms cannot be created unless you also deploy the game server. This repository includes a Render Blueprint in `render.yaml` for that server:
+
+1. In Render, create a Blueprint from this GitHub repository and deploy the `uno-table-game-server` web service.
+2. In the Render service’s environment settings, set `CORS_ORIGIN` to the exact Vercel site origin, such as `https://your-project.vercel.app` (no trailing slash). Add comma-separated origins if you use a custom domain too. Redeploy the Render service after changing it.
+3. In Vercel, add `VITE_SOCKET_URL` with the Render service URL, such as `https://uno-table-game-server.onrender.com`, for the Production environment. Add it to Preview too if you want preview deployments to use the game server; each preview origin must also be allowed by `CORS_ORIGIN`.
+4. Redeploy the Vercel frontend so the build includes `VITE_SOCKET_URL`. Check that opening `https://<your-render-service>.onrender.com/health` returns `{"status":"ok","rooms":0}`.
+5. Open the Vercel site, choose **Online**, and create a room. Use **LAN** only when running the server on the host’s local network with `npm run dev:lan`.
+
+Once the Render Blueprint is connected to the repository, it can auto-deploy server changes from GitHub as well. The Render free plan may sleep when idle; use an always-on plan for more reliable play. A code is not a connection address: everyone must be able to reach the game server. Room state is in memory and is lost when the server restarts.
 
 The guest profile/history live in browser local storage. Room reconnection credentials are stored locally so a player can rejoin the same in-memory room after a temporary disconnect.
 

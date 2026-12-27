@@ -1,11 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "fluid": true,
-  "functions": {
-    "api/socket-io/**": {
-      "maxDuration": 300
-    }
-  },
   "rewrites": [
     {
       "source": "/:path((?!api/).*)",

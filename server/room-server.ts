@@ -30,7 +30,6 @@ const ROOM_CODE_PATTERN = /^\d{4}$/;
 const VALID_VARIANTS: Variant[] = ["classic", "flip", "mercy"];
 
 export interface RoomServerOptions {
-  target: "local" | "vercel";
   appPort?: string;
   lanAddress?: string;
 }
@@ -170,7 +169,7 @@ function roomSnapshot(room: RoomRecord, options: RoomServerOptions): RoomSnapsho
   return {
     code: room.code,
     mode: room.mode,
-    serverAddress: options.target === "local" && room.mode === "lan" && localAddress
+    serverAddress: room.mode === "lan" && localAddress
       ? `http://${localAddress}:${appPort}`
       : "",
     hostId: room.hostId,
@@ -279,9 +278,6 @@ export function registerRoomHandlers(io: RoomIo, store: RoomStore, options: Room
     socket.on("room:create", (rawInput, ack) => respond(ack, async () => {
       if (socket.data.roomCode) return fail("Leave your current room before creating another.");
       const input = validateCreateInput(rawInput);
-      if (options.target === "vercel" && input.mode !== "online") {
-        return fail("LAN rooms are only available when running the game server on your local network.");
-      }
       const allowed = await store.rateLimit(`create:${clientKey(socket)}`, 5, 60_000);
       if (!allowed) return fail("Too many room creation attempts. Wait a minute and try again.");
 
@@ -312,9 +308,6 @@ export function registerRoomHandlers(io: RoomIo, store: RoomStore, options: Room
 
     socket.on("room:join", (rawInput, ack) => respond(ack, async () => {
       const input = validateJoinInput(rawInput);
-      if (options.target === "vercel" && input.mode !== "online") {
-        return fail("LAN rooms are only available when running the game server on your local network.");
-      }
       const allowed = await store.rateLimit(`join:${clientKey(socket)}`, 20, 60_000);
       if (!allowed) return fail("Too many room join attempts. Wait a minute and try again.");
 
@@ -352,10 +345,6 @@ export function registerRoomHandlers(io: RoomIo, store: RoomStore, options: Room
 
     socket.on("room:rejoin", (rawInput, ack) => respond(ack, async () => {
       const credentials = validateCredentials(rawInput);
-      if (options.target === "vercel" && credentials.mode !== "online") {
-        return fail("LAN rooms are only available when running the game server on your local network.");
-      }
-
       let joined = false;
       try {
         return await store.transact(credentials.code, async (room) => {
@@ -561,6 +550,8 @@ export function registerRoomHandlers(io: RoomIo, store: RoomStore, options: Room
           case "catch":
             next = engineAction(() => catchUno(state, seat.id));
             break;
+          case "timeout":
+            return fail("That move is invalid.");
         }
         setGame(room, next);
         return {

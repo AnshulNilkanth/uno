@@ -32,6 +32,7 @@ export interface RoomCredentials {
   code: string;
   token: string;
   mode: RoomMode;
+  role?: "host" | "guest";
 }
 
 export type RoomAck<T> = { ok: true; data: T } | { ok: false; error: string };
@@ -39,7 +40,8 @@ export type GameAction =
   | { type: "play"; cardId: string; options: PlayOptions }
   | { type: "draw" }
   | { type: "pass" }
-  | { type: "catch" };
+  | { type: "catch" }
+  | { type: "timeout" };
 
 export interface ClientToServerEvents {
   "room:create": (input: { mode: RoomMode; playerId: string; name: string; variant: Variant; rules: GameRules }, ack: (result: RoomAck<{ room: RoomSnapshot; credentials: RoomCredentials }>) => void) => void;
@@ -59,6 +61,17 @@ export interface ServerToClientEvents {
   "game:snapshot": (game: PublicGameState) => void;
   "room:closed": (reason: string) => void;
   "room:error": (reason: string) => void;
+}
+
+export interface GameClient {
+  readonly connected: boolean;
+  on(event: "connect", listener: () => void): this;
+  on(event: "connect_error", listener: (error: Error) => void): this;
+  on(event: "disconnect", listener: (reason: string) => void): this;
+  on<E extends keyof ServerToClientEvents>(event: E, listener: ServerToClientEvents[E]): this;
+  emit<E extends keyof ClientToServerEvents>(event: E, ...args: Parameters<ClientToServerEvents[E]>): this;
+  connect(): this;
+  disconnect(): this;
 }
 
 export type GameSocket = Socket<ServerToClientEvents, ClientToServerEvents>;

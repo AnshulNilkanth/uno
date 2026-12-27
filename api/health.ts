@@ -1,28 +1,25 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import Redis from "ioredis";
 
-let redis: Redis | null = null;
+const requiredVariables = [
+  "PUSHER_APP_ID",
+  "PUSHER_KEY",
+  "PUSHER_SECRET",
+  "PUSHER_CLUSTER",
+  "TWILIO_ACCOUNT_SID",
+  "TWILIO_API_KEY",
+  "TWILIO_API_SECRET",
+] as const;
 
-function getRedis(): Redis {
-  const url = process.env.REDIS_URL;
-  if (!url) throw new Error("REDIS_URL is not configured.");
-  if (!redis) {
-    redis = new Redis(url, { maxRetriesPerRequest: 1, retryStrategy: () => null });
-    redis.on("error", (error: Error) => console.error("Health check Redis error.", error.message));
-  }
-  return redis;
-}
-
-export default async function handler(_request: IncomingMessage, response: ServerResponse): Promise<void> {
-  try {
-    await getRedis().ping();
-    response.statusCode = 200;
-    response.setHeader("Content-Type", "application/json");
-    response.end(JSON.stringify({ status: "ok", redis: "ok" }));
-  } catch (error) {
-    console.error("Production health check failed.", error);
+export default function handler(_request: IncomingMessage, response: ServerResponse): void {
+  response.setHeader("Cache-Control", "no-store");
+  response.setHeader("Content-Type", "application/json");
+  const missing = requiredVariables.filter((name) => !process.env[name]);
+  if (missing.length) {
     response.statusCode = 503;
-    response.setHeader("Content-Type", "application/json");
-    response.end(JSON.stringify({ status: "error", redis: "unavailable" }));
+    response.end(JSON.stringify({ status: "error", configuration: "incomplete", missing }));
+    return;
   }
+
+  response.statusCode = 200;
+  response.end(JSON.stringify({ status: "ok", signaling: "configured", turn: "configured" }));
 }

@@ -12,8 +12,9 @@ import {
   recordTimeout,
 } from "./game/engine";
 import { type Card, type Color, type GameRules, type GameState, type Variant } from "./game/types";
-import type { GameAction, GameSocket, PublicGameState, RoomCredentials, RoomMode, RoomSnapshot } from "./net/protocol";
-import { LOCAL_SOCKET_PATH, resolveRoomMode, VERCEL_SOCKET_PATH } from "./net/socket-config";
+import type { GameAction, GameClient, GameSocket, PublicGameState, RoomCredentials, RoomMode, RoomSnapshot } from "./net/protocol";
+import { createOnlineClient } from "./net/peer-room-client";
+import { LOCAL_SOCKET_PATH, resolveRoomMode } from "./net/socket-config";
 
 type Profile = {
   id: string;
@@ -143,7 +144,8 @@ export default function App() {
   const [shareNotice, setShareNotice] = useState("");
   const [installPrompt, setInstallPrompt] = useState<InstallPrompt | null>(null);
   const recordedMatch = useRef<string | null>(null);
-  const socketRef = useRef<GameSocket | null>(null);
+  const socketRef = useRef<GameClient | null>(null);
+  const socketModeRef = useRef<"online" | "lan" | null>(null);
   const roomCredentialsRef = useRef<RoomCredentials | null>(null);
   const lastFeedbackKey = useRef<string | null>(null);
   const feedbackTimer = useRef<number | null>(null);
@@ -151,6 +153,7 @@ export default function App() {
   const groupPlayTriggered = useRef(false);
   const roomRequestPending = useRef(false);
   const actionPending = useRef(false);
+  const rejoinOnConnect = useRef(false);
 
   useEffect(() => localStorage.setItem(PROFILE_KEY, JSON.stringify(profile)), [profile]);
   useEffect(() => localStorage.setItem(RESULTS_KEY, JSON.stringify(results)), [results]);
@@ -212,6 +215,7 @@ export default function App() {
   const isMyTurn = !room || current?.id === profile.id;
   const wins = results.filter((result) => result.winner === profile.id).length;
   const winRate = results.length ? Math.round((wins / results.length) * 100) : 0;
+  const onlineRoomCodes = import.meta.env.PROD || playMode === "online";
   const variantName = useMemo(() => VARIANTS.find((item) => item.id === game?.variant)?.name ?? "", [game?.variant]);
 
   function getCatchPlayerId(): string | null {
@@ -223,33 +227,48 @@ export default function App() {
     return game.players.find((player) => player.active && player.id !== caughtPlayerId)?.id ?? null;
   }
 
-  function getSocket(): GameSocket {
+  function getSocket(): GameClient {
+    const usePeerNetworking = import.meta.env.PROD || playMode === "online" || roomCredentialsRef.current?.mode === "online";
+    const requestedSocketMode = usePeerNetworking ? "online" : "lan";
+    if (socketRef.current && socketModeRef.current !== requestedSocketMode) {
+      socketRef.current.disconnect();
+      socketRef.current = null;
+    }
     if (!socketRef.current) {
-      const socketOptions = import.meta.env.PROD
-        ? { path: VERCEL_SOCKET_PATH, transports: ["websocket" as const] }
-        : { path: LOCAL_SOCKET_PATH };
-      const socket = io(window.location.origin, { ...socketOptions, reconnection: true, timeout: 10_000 }) as GameSocket;
+      const socket = usePeerNetworking
+        ? createOnlineClient()
+        : io(window.location.origin, { path: LOCAL_SOCKET_PATH, reconnection: true, timeout: 10_000 }) as GameSocket;
       socket.on("connect_error", () => {
         setConnectionStatus("offline");
-        setError(import.meta.env.PROD
-          ? "Could not reach the Vercel game server. Check the /api/socket-io function and REDIS_URL configuration."
+        setError(onlineRoomCodes
+          ? "Could not reach the multiplayer signaling service. Check Pusher configuration and your connection."
           : "Could not reach the game server. Check that it is running and your connection is available.");
       });
       socket.on("connect", () => {
         setConnectionStatus("connected");
         setError("");
         const credentials = roomCredentialsRef.current;
-        if (credentials) socket.emit("room:rejoin", credentials, (result) => {
-          if (!result.ok) {
-            setRoomCredentials(null);
-            setError(result.error);
-            return;
-          }
-          setRoom(result.data.room);
-        });
+        if (credentials && (credentials.mode === "lan" || rejoinOnConnect.current)) {
+          rejoinOnConnect.current = false;
+          socket.emit("room:rejoin", credentials, (result) => {
+            if (!result.ok) {
+              setRoomCredentials(null);
+              setError(result.error);
+              return;
+            }
+            setRoomCredentials(credentials);
+            setRoom(result.data.room);
+          });
+        }
       });
       socket.on("disconnect", () => setConnectionStatus("reconnecting"));
-      socket.on("room:snapshot", (snapshot) => setRoom(snapshot));
+      socket.on("room:snapshot", (snapshot) => {
+        setRoom(snapshot);
+        if (snapshot.mode === "online" && snapshot.status === "waiting") {
+          setGame(null);
+          setPrivateTurnReady(false);
+        }
+      });
       socket.on("game:snapshot", (snapshot: PublicGameState) => {
         setGame(snapshot);
         setPrivateTurnReady(true);
@@ -263,6 +282,7 @@ export default function App() {
       });
       socket.on("room:error", (reason) => setError(reason));
       socketRef.current = socket;
+      socketModeRef.current = requestedSocketMode;
     } else if (!socketRef.current.connected) {
       socketRef.current.connect();
     }
@@ -278,18 +298,12 @@ export default function App() {
       localStorage.removeItem(ROOM_SESSION_KEY);
     }
     if (!saved) return;
+    roomCredentialsRef.current = saved;
+    setRoomCredentials(saved);
+    setPlayMode(saved.mode);
+    rejoinOnConnect.current = true;
     setConnectionStatus("connecting");
-    const socket = getSocket();
-    socket.emit("room:rejoin", saved, (result) => {
-      if (!result.ok) {
-        setRoomCredentials(null);
-        setError(result.error);
-        return;
-      }
-      setRoomCredentials(saved);
-      setRoom(result.data.room);
-      setPlayMode(saved!.mode);
-    });
+    getSocket();
     return undefined;
   }, []);
 
@@ -321,6 +335,9 @@ export default function App() {
       if (remaining === 0) {
         if (room) {
           setClock(0);
+          if (room.mode === "online" && room.hostId === profile.id) {
+            sendRemoteAction({ type: "timeout" });
+          }
         } else {
           setGame((state) => {
             if (!state || state.status !== "playing") return state;
@@ -376,7 +393,7 @@ export default function App() {
     const requestTimeout = window.setTimeout(() => {
       roomRequestPending.current = false;
       setConnectionStatus("offline");
-      setError("The game server did not respond. Check your connection and server configuration, then try again.");
+      setError("The multiplayer service did not respond. Check your connection and server configuration, then try again.");
     }, 10_000);
     socket.emit("room:create", {
       mode: resolveRoomMode(playMode === "offline" ? "lan" : playMode, import.meta.env.PROD),
@@ -405,8 +422,8 @@ export default function App() {
 
   function joinRemoteRoom() {
     const code = joinCode.trim();
-    if (!/^\d{4}$/.test(code)) {
-      setError("Enter the four-digit room code.");
+    if (onlineRoomCodes ? !/^[A-HJ-NP-Z2-9]{8}$/i.test(code) : !/^\d{4}$/.test(code)) {
+      setError(onlineRoomCodes ? "Enter the eight-character room code." : "Enter the four-digit room code.");
       return;
     }
     if (playMode === "offline") {
@@ -421,7 +438,7 @@ export default function App() {
     const requestTimeout = window.setTimeout(() => {
       roomRequestPending.current = false;
       setConnectionStatus("offline");
-      setError("The game server did not respond. Check your connection and server configuration, then try again.");
+      setError("The multiplayer service did not respond. Check your connection and server configuration, then try again.");
     }, 10_000);
     socket.emit("room:join", {
       mode: resolveRoomMode(playMode, import.meta.env.PROD),
@@ -603,6 +620,7 @@ export default function App() {
       if (socket?.connected) socket.emit("room:leave", () => socket.disconnect());
       else socket?.disconnect();
       socketRef.current = null;
+      socketModeRef.current = null;
     }
     setRoom(null);
     setRoomCredentials(null);
@@ -627,8 +645,8 @@ export default function App() {
           <section className="lobby-invite">
             <span className="eyebrow">{hostView ? "YOUR ROOM IS READY" : "YOU’RE IN THE ROOM"}</span>
             <h1>Invite your<br /><span>game-night crew.</span></h1>
-            <p>Share this four-digit code with friends. Everyone must open the same app address.</p>
-            <div className="room-code" aria-label={`Room code ${room.code}`}>{room.code.split("").map((digit, index) => <span key={index}>{digit}</span>)}</div>
+            <p>Share this room code with friends. Everyone must open the same app address.</p>
+            <div className={`room-code ${room.code.length === 8 ? "online-room-code" : ""}`} aria-label={`Room code ${room.code}`}>{room.code.split("").map((digit, index) => <span key={index}>{digit}</span>)}</div>
             <button className="button button-primary button-large" onClick={() => void shareRoomCode()}>Share invitation <span>↗</span></button>
             <div className="room-address"><small>{room.mode === "lan" ? "HOST LAN ADDRESS" : "APP ADDRESS"}</small><b>{room.mode === "lan" ? room.serverAddress || "Open the host’s LAN IP on port 5173" : window.location.origin}</b></div>
             <p className="fine-print">{room.mode === "lan"
@@ -669,7 +687,7 @@ export default function App() {
               {hostView && room.status === "waiting"
                 ? <button className="button button-primary button-large start-room" disabled={connectedCount < 2} onClick={startRemoteGame}>{connectedCount < 2 ? "Waiting for players…" : "Start match →"}</button>
                 : <p className="lobby-waiting">{room.status === "waiting" ? "The host will start the match when everyone is ready." : "Connecting to the live match…"}</p>}
-              <p className="fine-print">No player can see another player’s cards. The server validates every move and keeps each hand private.</p>
+              <p className="fine-print">Only your own cards are sent to your device. The host validates moves and distributes private hands.</p>
             </article>
           </section>
         </div>
@@ -964,13 +982,13 @@ export default function App() {
               </div> : <div className="room-actions">
                 <div className="room-action-card">
                   <div><span className="eyebrow">HOST A GAME</span><b>{playMode === "lan" ? (import.meta.env.PROD ? "Create a Vercel-hosted room" : "Create a LAN room") : "Create an online room"}</b><small>{playMode === "lan"
-                    ? (import.meta.env.PROD ? "Uses the Vercel game server; friends can join from anywhere." : "Share your local network address and four-digit code.")
+                    ? (import.meta.env.PROD ? "Uses temporary signaling and peer-to-peer gameplay across networks." : "Share your local network address and four-digit code.")
                     : "Share the website link and code with friends anywhere."}</small></div>
                   <button className="button button-primary" onClick={createRemoteRoom} disabled={connectionStatus === "connecting"}>Create room <span>→</span></button>
                 </div>
                 <div className="room-action-card join-room-card">
-                  <label><span className="eyebrow">JOIN A GAME</span><b>Have an invitation code?</b><input inputMode="numeric" maxLength={4} value={joinCode} onChange={(event) => setJoinCode(event.target.value.replace(/\D/g, "").slice(0, 4))} placeholder="4-digit code" aria-label="Four-digit room code" /></label>
-                  <button className="button button-quiet" onClick={joinRemoteRoom} disabled={joinCode.length !== 4 || connectionStatus === "connecting"}>Join room <span>↗</span></button>
+                  <label><span className="eyebrow">JOIN A GAME</span><b>Have an invitation code?</b><input inputMode={onlineRoomCodes ? "text" : "numeric"} maxLength={onlineRoomCodes ? 8 : 4} value={joinCode} onChange={(event) => setJoinCode(onlineRoomCodes ? event.target.value.toUpperCase().replace(/[^A-HJ-NP-Z2-9]/g, "").slice(0, 8) : event.target.value.replace(/\D/g, "").slice(0, 4))} placeholder={onlineRoomCodes ? "8-character code" : "4-digit code"} aria-label={onlineRoomCodes ? "Eight-character room code" : "Four-digit room code"} /></label>
+                  <button className="button button-quiet" onClick={joinRemoteRoom} disabled={joinCode.length !== (onlineRoomCodes ? 8 : 4) || connectionStatus === "connecting"}>Join room <span>↗</span></button>
                 </div>
               </div>}
               <p className="fine-print">{playMode === "offline"
@@ -979,7 +997,7 @@ export default function App() {
                   ? (import.meta.env.PROD
                     ? "On Vercel, this selection creates an internet-accessible room using Vercel’s game server. For a true same-Wi-Fi LAN room, run the app on the host device."
                     : "LAN uses the host’s running server. Everyone must open the host’s LAN address on the same Wi-Fi/network.")
-                  : "Online play works across networks when everyone opens the same publicly hosted app. The room code alone does not create an internet connection."}</p>
+                  : "Online play uses temporary room discovery and peer-to-peer game connections. Network restrictions may require TURN relay service."}</p>
             </section>
             <section className="lower-grid">
               <article className="panel recent-panel"><div className="section-heading"><div><span className="eyebrow">YOUR TABLE HISTORY</span><h2>Recent matches</h2></div><button className="text-button" onClick={() => setPage("profile")}>View all →</button></div>
@@ -987,8 +1005,8 @@ export default function App() {
               </article>
               <article className="rules-promo"><div><span className="eyebrow">NEW TO THE TABLE?</span><h2>Learn the moves.<br />Then make your own.</h2><p>A quick guide to colors, action cards, and house rules.</p><button className="button button-light" onClick={() => setPage("rules")}>Open rules guide <span>↗</span></button></div><div className="promo-cards"><i>+2</i><i>↻</i><i>W</i></div></article>
             </section>
-            <div className="infra-note"><span>ⓘ</span><p><b>Online rooms use the authoritative game server.</b> Voice chat and APK downloads are not configured. {import.meta.env.PROD
-              ? "On Vercel, LAN selection uses the Vercel-hosted server and is available over the internet; Vercel cannot host inside your local Wi-Fi network."
+            <div className="infra-note"><span>ⓘ</span><p><b>Online rooms use host-authoritative peer-to-peer gameplay.</b> Voice chat and APK downloads are not configured. {import.meta.env.PROD
+              ? "Vercel serves the app and temporary signaling APIs; WebRTC carries the game between players."
               : "For LAN play, run the app on the host’s network and share its LAN address."}</p></div>
           </div>
         )}
